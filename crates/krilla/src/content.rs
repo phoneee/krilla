@@ -8,6 +8,7 @@ use std::sync::Arc;
 use float_cmp::approx_eq;
 use pdf_writer::types::TextRenderingMode;
 use pdf_writer::{Content, Finish, Name, Ref, Str, TextStr};
+use skrifa::MetadataProvider;
 use tiny_skia_path::{Path, PathSegment, PathVerb};
 
 use crate::color::rgb;
@@ -35,9 +36,142 @@ use crate::serialize::{MaybeDeviceColorSpace, SerializeContext};
 use crate::stream::Stream;
 use crate::text::group::{use_text_spanner, GlyphGroup, GlyphGrouper, GlyphSpan, GlyphSpanner};
 use crate::text::type3::ColoredGlyph;
-use crate::text::{Font, FontContainer, FontIdentifier, PdfFont, PDF_UNITS_PER_EM};
+use crate::text::{Font, FontContainer, FontIdentifier, PDFGlyph, PdfFont, PDF_UNITS_PER_EM};
 use crate::text::{Glyph, GlyphId};
 use crate::util::{calculate_stroke_bbox, NameExt};
+
+/// The invisible character mapped onto the non-carrier component glyphs of a
+/// [`SharedGlyphCluster`]. U+2060 WORD JOINER is zero-width and is dropped by text
+/// extraction, so a cluster copies as the single precomposed character rather than
+/// its components.
+const COMPONENT_JOINER: char = '\u{2060}';
+
+/// A precomposed character that the shaper renders through several *component*
+/// glyphs whose glyph ids are shared with the standalone components themselves.
+///
+/// Because the glyphs are shared, no per-CID ToUnicode entry can spell the
+/// precomposed character without corrupting the standalone components, so krilla
+/// would normally fall back to inline `/ActualText` — which Apple Preview/PDFKit
+/// and Firefox ignore, dropping the character on copy. For such a cluster,
+/// [`ContentBuilder::try_emit_aliased_cluster`] instead gives each component glyph
+/// a fresh *alias* CID (same outline, own ToUnicode): the carrier — the last
+/// component, emitted after any reordered mark — takes the whole precomposed
+/// character and the earlier components take an invisible [`COMPONENT_JOINER`], so
+/// the ToUnicode CMap alone round-trips in glyph order without `/ActualText`.
+///
+/// `components` is the character's Unicode compatibility decomposition, in glyph
+/// (visual) order. The canonical example is Thai sara-am `ำ` (U+0E33), whose
+/// `<compat>` decomposition is nikhahit `◌ํ` (U+0E4D) + sara-aa `า` (U+0E32), both
+/// shared with the standalone vowels.
+struct SharedGlyphCluster {
+    /// The precomposed character as it appears in the source text.
+    precomposed: char,
+    /// Its Unicode compatibility decomposition, in glyph order; the last entry is
+    /// the carrier that takes the precomposed character's ToUnicode text.
+    components: &'static [char],
+}
+
+/// Registry of precomposed characters whose shaped glyphs are shared with their
+/// standalone components (see [`SharedGlyphCluster`]). Add an entry to extend the
+/// duplicate-CID copy fix to another complex script.
+const SHARED_GLYPH_CLUSTERS: &[SharedGlyphCluster] = &[
+    // Thai sara-am `◌ำ` (U+0E33) -> nikhahit `◌ํ` (U+0E4D) + sara-aa `า` (U+0E32).
+    SharedGlyphCluster {
+        precomposed: '\u{0E33}',
+        components: &['\u{0E4D}', '\u{0E32}'],
+    },
+];
+
+/// The ToUnicode role planned for one glyph of an aliased cluster by
+/// [`plan_alias_roles`].
+#[derive(Debug, PartialEq)]
+enum AliasRole {
+    /// A component glyph carrying its precomposed character's full text.
+    Carrier(char),
+    /// A non-carrier component glyph, mapped to the invisible [`COMPONENT_JOINER`].
+    Joiner,
+    /// An ordinary glyph mapping 1:1 to its own source character.
+    Real(char),
+}
+
+/// Plan a ToUnicode role for every glyph of a spanned cluster whose text contains
+/// one or more [`SHARED_GLYPH_CLUSTERS`] precomposed characters, or return `None`
+/// to fall back to `/ActualText`.
+///
+/// `glyph_gids` are the shaped glyph ids in visual order, `text` is the cluster's
+/// source text, and `gid_of` resolves a component character to its standalone glyph
+/// id via the font cmap. Component glyphs are matched by glyph id; every *other*
+/// glyph takes the next non-precomposed character positionally — robust to a
+/// contextually-substituted mark whose shaped gid differs from its cmap gid (e.g. a
+/// lowered tone mark in Thai `น้ำ`).
+fn plan_alias_roles(
+    glyph_gids: &[u32],
+    text: &str,
+    gid_of: impl Fn(char) -> Option<u32>,
+) -> Option<Vec<AliasRole>> {
+    // Registry entries whose precomposed character occurs in this cluster.
+    let active: Vec<&SharedGlyphCluster> = SHARED_GLYPH_CLUSTERS
+        .iter()
+        .filter(|r| text.contains(r.precomposed))
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+
+    // Resolve each active rule's components to standalone glyph ids:
+    // `(gid, is_carrier, precomposed)`. A gid shared between two components or rules
+    // is ambiguous, so bail to `/ActualText`.
+    let mut components: Vec<(u32, bool, char)> = Vec::new();
+    for rule in &active {
+        let last = rule.components.len().checked_sub(1)?;
+        for (i, &c) in rule.components.iter().enumerate() {
+            let gid = gid_of(c)?;
+            if components.iter().any(|&(g, _, _)| g == gid) {
+                return None;
+            }
+            components.push((gid, i == last, rule.precomposed));
+        }
+    }
+
+    // Characters that are not any active rule's precomposed character.
+    let other_chars: Vec<char> = text
+        .chars()
+        .filter(|c| !active.iter().any(|r| r.precomposed == *c))
+        .collect();
+
+    let mut roles: Vec<AliasRole> = Vec::with_capacity(glyph_gids.len());
+    let mut counts = vec![0usize; components.len()];
+    let mut real = 0usize;
+    for &gid in glyph_gids {
+        if let Some(idx) = components.iter().position(|&(g, _, _)| g == gid) {
+            counts[idx] += 1;
+            let (_, is_carrier, precomposed) = components[idx];
+            roles.push(if is_carrier {
+                AliasRole::Carrier(precomposed)
+            } else {
+                AliasRole::Joiner
+            });
+        } else {
+            // Positional: the k-th non-component glyph takes the k-th other char.
+            let &c = other_chars.get(real)?;
+            real += 1;
+            roles.push(AliasRole::Real(c));
+        }
+    }
+
+    // Each component must appear exactly once per precomposed occurrence, and every
+    // other char must be consumed — otherwise a standalone component is mixed in.
+    for (&(_, _, precomposed), &count) in components.iter().zip(&counts) {
+        if count != text.chars().filter(|c| *c == precomposed).count() {
+            return None;
+        }
+    }
+    if real != other_chars.len() {
+        return None;
+    }
+
+    Some(roles)
+}
 
 pub(crate) struct ContentBuilder {
     rd_builder: ResourceDictionaryBuilder,
@@ -620,6 +754,188 @@ impl ContentBuilder {
         positioned.finish();
     }
 
+    /// Like [`Self::encode_glyphs_with_individual_positioning`], but the CID for
+    /// each glyph is supplied explicitly. Used by the aliased-cluster path, which
+    /// draws some glyphs under a *duplicate* CID (same outline, different
+    /// ToUnicode) — see [`ContentBuilder::try_emit_aliased_cluster`].
+    fn encode_glyphs_with_cids(
+        &mut self,
+        cur_x: &mut f32,
+        pdf_font: &dyn PdfFont,
+        size: f32,
+        glyphs: &[impl Glyph],
+        cids: &[u16],
+    ) {
+        self.scratch.clear();
+        let encoded = &mut self.scratch;
+
+        let mut adjustment = 0.0;
+        let mut positioned = self.content.show_positioned();
+        let mut items = positioned.items();
+
+        for (glyph, &cid) in glyphs.iter().zip(cids) {
+            let pdf_glyph = PDFGlyph::Cid(cid);
+            let scale = |val| val * pdf_font.units_per_em();
+
+            let x_advance = scale(glyph.x_advance(1.0));
+            // The real glyph id still gives the correct default advance; the alias
+            // only changes the CID written to the stream, not the rendered outline.
+            let font_advance = pdf_font
+                .font()
+                .advance_width(glyph.glyph_id())
+                .map(|n| scale(n / pdf_font.font().units_per_em()));
+            let x_offset = scale(glyph.x_offset(1.0));
+
+            adjustment += x_offset;
+
+            if !approx_eq!(f32, adjustment, 0.0, epsilon = 0.001) {
+                if !encoded.is_empty() {
+                    items.show(Str(encoded));
+                    encoded.clear();
+                }
+                items.adjust(-(adjustment / pdf_font.units_per_em() * PDF_UNITS_PER_EM));
+                adjustment = 0.0;
+            }
+
+            pdf_glyph.encode_into(encoded);
+
+            if let Some(font_advance) = font_advance {
+                adjustment += x_advance - font_advance;
+            }
+
+            adjustment -= x_offset;
+            *cur_x += glyph.x_advance(size);
+        }
+
+        if !encoded.is_empty() {
+            items.show(Str(encoded));
+        }
+
+        items.finish();
+        positioned.finish();
+    }
+
+    /// If `fragment` is a cluster containing a [`SHARED_GLYPH_CLUSTERS`] precomposed
+    /// character, draw it with duplicate-CID ToUnicode and return `true`; otherwise
+    /// return `false` and let the caller fall back to the normal `/ActualText` path.
+    ///
+    /// Such a character shapes into component glyphs whose GIDs are shared with the
+    /// standalone components, so no per-CID ToUnicode can spell it without corrupting
+    /// the standalones — which is why krilla normally falls back to `/ActualText`
+    /// (only honoured by Acrobat/Chrome). Here we instead give those glyphs fresh
+    /// *alias* CIDs (same outline, own ToUnicode): the carrier component carries the
+    /// whole character and the others carry an invisible [`COMPONENT_JOINER`], so the
+    /// ToUnicode CMap alone round-trips in glyph order even for viewers that ignore
+    /// `/ActualText` (Apple Preview, Firefox). Other glyphs keep their real CID and
+    /// 1:1 mapping. See [`plan_alias_roles`] for the alignment, which aborts (keeping
+    /// the `/ActualText` path) on any non-glyf font or cluster that does not align.
+    /// The motivating case is Thai sara-am `ำ`; see [`SharedGlyphCluster`].
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_aliased_cluster(
+        &mut self,
+        cur_x: &mut f32,
+        cur_y: f32,
+        fragment: &GlyphSpan<'_, impl Glyph>,
+        sc: &mut SerializeContext,
+        fill_render_mode: TextRenderingMode,
+        font_container: Rc<RefCell<FontContainer>>,
+        context_color: rgb::Color,
+        font_size: f32,
+    ) -> bool {
+        let (glyphs, text) = match fragment {
+            GlyphSpan::Spanned(g, t) => (*g, *t),
+            GlyphSpan::Unspanned(_) => return false,
+        };
+
+        // Plan a ToUnicode role for every glyph, resolving component characters to
+        // their standalone glyph ids through the font cmap. `None` means this cluster
+        // is not an aliased cluster (or does not align), so keep the `/ActualText`
+        // path.
+        let glyph_gids: Vec<u32> = glyphs.iter().map(|g| g.glyph_id().to_u32()).collect();
+        let roles = {
+            let borrowed = font_container.borrow();
+            let cid_font = borrowed.cid_font();
+            if !cid_font.is_glyf() {
+                return false;
+            }
+            let font = cid_font.font();
+            let charmap = font.font_ref().charmap();
+            match plan_alias_roles(&glyph_gids, text, |c| charmap.map(c).map(|g| g.to_u32())) {
+                Some(roles) => roles,
+                None => return false,
+            }
+        };
+
+        // Commit: allocate alias / real CIDs and set their ToUnicode.
+        let mut cids: Vec<u16> = Vec::with_capacity(glyphs.len());
+        let font_identifier;
+        {
+            let mut fc = font_container.borrow_mut();
+            font_identifier = fc.cid_font().identifier();
+            for (g, role) in glyphs.iter().zip(&roles) {
+                let cid = match role {
+                    AliasRole::Joiner => fc.cid_font_mut().add_alias(
+                        g.glyph_id(),
+                        COMPONENT_JOINER.to_string(),
+                        g.location(),
+                    ),
+                    AliasRole::Carrier(c) => {
+                        fc.cid_font_mut()
+                            .add_alias(g.glyph_id(), c.to_string(), g.location())
+                    }
+                    AliasRole::Real(c) => {
+                        let (id, pdf_glyph) =
+                            fc.add_glyph(ColoredGlyph::new(g.glyph_id(), context_color));
+                        match pdf_glyph {
+                            PDFGlyph::Cid(cid) => {
+                                fc.get_from_identifier_mut(id).unwrap().set_codepoints(
+                                    pdf_glyph,
+                                    c.to_string(),
+                                    g.location(),
+                                );
+                                Some(cid)
+                            }
+                            PDFGlyph::Type3(_) => None,
+                        }
+                    }
+                };
+                match cid {
+                    Some(c) => cids.push(c),
+                    None => return false,
+                }
+            }
+        }
+
+        // Emit: same set-up as a normal glyph group, but with explicit CIDs and no
+        // /ActualText (the ToUnicode now round-trips on its own).
+        let borrowed = font_container.borrow();
+        let pdf_font = borrowed
+            .get_from_identifier(font_identifier.clone())
+            .unwrap();
+
+        if fill_render_mode == TextRenderingMode::Fill || pdf_font.force_fill() {
+            self.content
+                .set_text_rendering_mode(TextRenderingMode::Fill);
+        } else if fill_render_mode == TextRenderingMode::FillStroke {
+            self.content
+                .set_text_rendering_mode(TextRenderingMode::FillStroke);
+        } else {
+            self.content
+                .set_text_rendering_mode(TextRenderingMode::Stroke);
+        }
+
+        let font_name = self
+            .rd_builder
+            .register_resource(sc.register_font_identifier(font_identifier));
+        self.content.set_font(font_name.to_pdf_name(), font_size);
+        self.content.set_text_matrix(
+            Transform::from_row(1.0, 0.0, 0.0, -1.0, *cur_x, cur_y).to_pdf_transform(),
+        );
+
+        self.encode_glyphs_with_cids(cur_x, pdf_font, font_size, glyphs, &cids);
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fill_stroke_glyph_run(
         &mut self,
@@ -728,6 +1044,24 @@ impl ContentBuilder {
         font_size: f32,
         reversed: bool,
     ) {
+        // Clusters with a shared-glyph precomposed character (e.g. Thai sara-am) are
+        // drawn with duplicate-CID ToUnicode so they copy correctly without relying
+        // on /ActualText. Falls through on anything else.
+        if !reversed
+            && self.try_emit_aliased_cluster(
+                cur_x,
+                *cur_y,
+                &fragment,
+                sc,
+                fill_render_mode,
+                font_container.clone(),
+                context_color,
+                font_size,
+            )
+        {
+            return;
+        }
+
         if let Some(text) = fragment.actual_text() {
             let mut actual_text = self
                 .content
@@ -1255,4 +1589,85 @@ fn get_glyphs_bbox(glyphs: &[impl Glyph], x: f32, y: f32, size: f32, font: Font)
     }
 
     Rect::from_ltrb(bl, bt, br, bb).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plan_alias_roles, AliasRole};
+
+    // Synthetic standalone glyph ids for the Thai sara-am components and a few
+    // letters, so the planner can be exercised without a real font.
+    const NIKHAHIT: u32 = 100; // ◌ํ U+0E4D (first component, joiner)
+    const SARA_AA: u32 = 200; //  า  U+0E32 (last component, carrier)
+    const NOR: u32 = 300; //      น  U+0E19
+    const TONE: u32 = 400; //     ้  U+0E49 (mai tho)
+
+    const SARA_AM: char = '\u{0E33}';
+
+    fn gid_of(c: char) -> Option<u32> {
+        match c {
+            '\u{0E4D}' => Some(NIKHAHIT),
+            '\u{0E32}' => Some(SARA_AA),
+            '\u{0E19}' => Some(NOR),
+            '\u{0E49}' => Some(TONE),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn saraam_alone_aliases_its_components() {
+        // `ำ` shapes to nikhahit + sara-aa; carrier (sara-aa) gets `ำ`, the other an
+        // invisible joiner.
+        let roles = plan_alias_roles(&[NIKHAHIT, SARA_AA], "\u{0E33}", gid_of).unwrap();
+        assert_eq!(roles, vec![AliasRole::Joiner, AliasRole::Carrier(SARA_AM)]);
+    }
+
+    #[test]
+    fn tone_reordered_between_components_is_positional() {
+        // `น้ำ` (น + ้ + ำ) shapes to [น, nikhahit, tone, sara-aa]; the contextually
+        // lowered tone glyph has a different gid from its cmap gid, so it is matched
+        // by position, not by cmap.
+        let shaped_tone = 999;
+        let roles = plan_alias_roles(
+            &[NOR, NIKHAHIT, shaped_tone, SARA_AA],
+            "\u{0E19}\u{0E49}\u{0E33}",
+            gid_of,
+        )
+        .unwrap();
+        assert_eq!(
+            roles,
+            vec![
+                AliasRole::Real('\u{0E19}'),
+                AliasRole::Joiner,
+                AliasRole::Real('\u{0E49}'),
+                AliasRole::Carrier(SARA_AM),
+            ]
+        );
+    }
+
+    #[test]
+    fn cluster_without_precomposed_char_falls_back() {
+        assert!(plan_alias_roles(&[NOR, TONE], "\u{0E19}\u{0E49}", gid_of).is_none());
+    }
+
+    #[test]
+    fn standalone_component_mixed_in_falls_back() {
+        // One `ำ` plus a standalone `า` yields two sara-aa glyphs but only one `ำ`,
+        // so the per-component count check rejects it.
+        assert!(
+            plan_alias_roles(&[NIKHAHIT, SARA_AA, SARA_AA], "\u{0E33}\u{0E32}", gid_of).is_none()
+        );
+    }
+
+    #[test]
+    fn extra_non_component_glyph_falls_back() {
+        // More non-component glyphs than non-precomposed characters cannot align.
+        assert!(plan_alias_roles(&[NOR, NIKHAHIT, SARA_AA], "\u{0E33}", gid_of).is_none());
+    }
+
+    #[test]
+    fn missing_component_in_font_falls_back() {
+        // A font cmap that lacks a component character cannot drive the alias path.
+        assert!(plan_alias_roles(&[NIKHAHIT, SARA_AA], "\u{0E33}", |_| None).is_none());
+    }
 }

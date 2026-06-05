@@ -247,25 +247,35 @@ where
         self.slice = tail;
 
         let spanned = use_span.unwrap_or(false);
-        if spanned {
-            // A spanned run is a single cluster whose glyphs share one text range.
-            // `func` assigns the whole cluster's text to the first glyph that can carry
-            // it and nothing to the rest, relying on `/ActualText`. Viewers that ignore
-            // inline `/ActualText` (Apple Preview/PDFKit, Firefox) then drop the marks
-            // (e.g. Thai `จุด` copies as `จด`). Give every glyph that still has no
-            // codepoint its share of the cluster's characters — those not already
-            // covered by a sibling glyph — so the ToUnicode CMap alone round-trips.
-            distribute_cluster_codepoints(
+
+        // A spanned run is a single cluster whose glyphs share one text range.
+        // `func` assigns the whole cluster's text to the first glyph that can carry
+        // it and nothing to the rest, relying on `/ActualText`. Viewers that ignore
+        // inline `/ActualText` (Apple Preview/PDFKit, Firefox) then drop the marks
+        // (e.g. Thai `จุด` copies as `จด`). Give every glyph that still has no
+        // codepoint its share of the cluster's characters — those not already
+        // covered by a sibling glyph — so the ToUnicode CMap alone round-trips.
+        let distributed = spanned
+            && distribute_cluster_codepoints(
                 head,
                 &self.text[first_range.clone()],
                 self.context_color,
                 &mut self.font_container.borrow_mut(),
             );
-        }
 
-        let fragment = match spanned {
-            true => GlyphSpan::Spanned(head, &self.text[first_range]),
-            false => GlyphSpan::Unspanned(head),
+        // When the cluster was distributed, the ToUnicode CMap round-trips it in glyph
+        // order on its own, so the `/ActualText` span is redundant — emit the run
+        // Unspanned so that viewers honoring `/ActualText` (Acrobat, Chrome) do not insert
+        // a spurious space after each span. We keep the span when codepoints are forced for
+        // every glyph (PDF/UA, where the span is still expected) and for clusters we could
+        // not distribute: a shared-glyph precomposed character such as Thai sara-am (handled
+        // downstream by `ContentBuilder::try_emit_aliased_cluster`) or a true ligature.
+        let keep_actual_text = spanned && !(distributed && !self.forbid_invalid_codepoints);
+
+        let fragment = if keep_actual_text {
+            GlyphSpan::Spanned(head, &self.text[first_range])
+        } else {
+            GlyphSpan::Unspanned(head)
         };
 
         Some(fragment)
@@ -279,12 +289,17 @@ where
 /// the marks unmapped and recoverable only via `/ActualText`. We fill those gaps from
 /// the characters not already covered by a sibling glyph, so the ToUnicode CMap alone
 /// round-trips in viewers that ignore inline `/ActualText`.
+///
+/// Returns whether it distributed — i.e. every glyph now carries its own codepoint and
+/// the ToUnicode CMap round-trips the cluster in glyph order on its own. The caller uses
+/// that to drop the now-redundant `/ActualText` span.
 fn distribute_cluster_codepoints<U>(
     head: &[U],
     cluster_text: &str,
     context_color: rgb::Color,
     font_container: &mut FontContainer,
-) where
+) -> bool
+where
     U: Glyph,
 {
     let chars: Vec<char> = cluster_text.chars().collect();
@@ -300,7 +315,7 @@ fn distribute_cluster_codepoints<U>(
     // reorder a matra across the cluster) keep `func`'s first-glyph-carries-all
     // behavior plus `/ActualText`, which already extracts correctly there.
     if head.len() != chars.len() {
-        return;
+        return false;
     }
 
     for (g, c) in head.iter().zip(chars) {
@@ -309,6 +324,8 @@ fn distribute_cluster_codepoints<U>(
         let pdf_font = font_container.get_from_identifier_mut(identifier).unwrap();
         pdf_font.set_codepoints(pdf_glyph, c.to_string(), g.location());
     }
+
+    true
 }
 
 pub(crate) struct GlyphGroup<'a, T>

@@ -2,6 +2,8 @@ use std::cell::{RefCell, RefMut};
 use std::ops::Range;
 use std::rc::Rc;
 
+use skrifa::MetadataProvider;
+
 use crate::color::rgb;
 use crate::text::type3::ColoredGlyph;
 use crate::text::Glyph;
@@ -304,18 +306,55 @@ where
 {
     let chars: Vec<char> = cluster_text.chars().collect();
 
-    // Only act on the 1:1 case: as many glyphs as characters, with no reordering
-    // between them (true for base + combining-mark clusters, e.g. `จุ`, `ตั้`). Then
-    // each glyph carries exactly its own character instead of the first glyph carrying
-    // the whole cluster and the rest nothing. This keeps a mark glyph that is shared
-    // across clusters (e.g. `◌ั` in both `กั` and `ตั้`) consistent, so the cluster
-    // round-trips through ToUnicode alone without dropping or doubling a mark.
+    // Act on the 1:1 case: as many glyphs as characters. Then each glyph can carry
+    // exactly its own character instead of the first glyph carrying the whole cluster
+    // and the rest nothing. This keeps a mark glyph that is shared across clusters
+    // (e.g. `◌ั` in both `กั` and `ตั้`) consistent, so the cluster round-trips through
+    // ToUnicode alone without dropping or doubling a mark.
     //
-    // Other counts (ligatures, one codepoint shaped to several glyphs, scripts that
-    // reorder a matra across the cluster) keep `func`'s first-glyph-carries-all
-    // behavior plus `/ActualText`, which already extracts correctly there.
+    // Other counts (ligatures, one codepoint shaped to several glyphs) keep `func`'s
+    // first-glyph-carries-all behavior plus `/ActualText`, which already extracts
+    // correctly there.
     if head.len() != chars.len() {
         return false;
+    }
+
+    // Shared-glyph safety guard. Per-glyph ToUnicode is correct only when each glyph is a
+    // safe carrier for its character. A glyph is safe if either (a) it is char[i]'s own
+    // nominal cmap glyph, or (b) it is no codepoint's nominal glyph at all (a pure GSUB
+    // variant, e.g. a contextual Thai tone-mark form — it has no standalone identity, so
+    // assigning it char[i] cannot collide). It is UNSAFE when it is the nominal glyph of a
+    // *different* codepoint: that glyph's CID is shared with a standalone character, so
+    // assigning char[i] collides with that character's ToUnicode (one CID, last write wins).
+    // Unsafe clusters bail to `func`'s first-glyph-carries-all mapping plus `/ActualText`,
+    // which extracts them correctly. This covers reordering matras (Devanagari `कि`, matra
+    // glyph is nominal for U+093F), two-part vowels (`ो` reuses the aa-matra glyph `ा`
+    // U+093E), and conjunct/medial forms that reuse standalone glyphs (Kannada, Myanmar);
+    // Thai stacking marks pass via (a)/(b) and keep copying in viewers that ignore
+    // `/ActualText`.
+    // Internal collision: two glyphs sharing a glyph id map to one CID, so they cannot carry
+    // distinct codepoints (last write wins) and a character is dropped (e.g. the repeated
+    // consonant in a Kannada conjunct). Bail to first-glyph-carries-all + `/ActualText`.
+    for (i, g) in head.iter().enumerate() {
+        if head[..i].iter().any(|h| h.glyph_id() == g.glyph_id()) {
+            return false;
+        }
+    }
+
+    let font = font_container.cid_font().font();
+    let charmap = font.font_ref().charmap();
+    let mut nominal_gids: Option<std::collections::HashSet<u32>> = None;
+    for (g, c) in head.iter().zip(chars.iter().copied()) {
+        let gid = g.glyph_id().to_skrifa();
+        if charmap.map(c) == Some(gid) {
+            continue; // (a) glyph is this character's own nominal glyph
+        }
+        let set = nominal_gids
+            .get_or_insert_with(|| charmap.mappings().map(|(_, g)| g.to_u32()).collect());
+        if set.contains(&gid.to_u32()) {
+            return false; // shared with a different codepoint's standalone glyph
+        }
+        // else (b) no codepoint's nominal glyph -> safe pure variant
     }
 
     for (g, c) in head.iter().zip(chars) {

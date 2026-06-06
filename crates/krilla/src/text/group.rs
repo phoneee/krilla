@@ -272,7 +272,7 @@ where
         // every glyph (PDF/UA, where the span is still expected) and for clusters we could
         // not distribute: a shared-glyph precomposed character such as Thai sara-am (handled
         // downstream by `ContentBuilder::try_emit_aliased_cluster`) or a true ligature.
-        let keep_actual_text = spanned && !(distributed && !self.forbid_invalid_codepoints);
+        let keep_actual_text = spanned && (!distributed || self.forbid_invalid_codepoints);
 
         let fragment = if keep_actual_text {
             GlyphSpan::Spanned(head, &self.text[first_range])
@@ -282,6 +282,57 @@ where
 
         Some(fragment)
     }
+}
+
+/// Decide whether a spanned cluster's codepoints can be distributed one-per-glyph
+/// without corrupting copy, given the font's cmap. Distributing is safe only for a 1:1,
+/// collision-free, shared-glyph-free cluster; otherwise the caller keeps `func`'s
+/// first-glyph-carries-all mapping plus `/ActualText`.
+///
+/// Split out as a pure predicate over glyph ids (rather than reading the font inline) so
+/// the guard can be unit-tested without rendering a PDF — mirroring the alias-role tests
+/// in `content.rs`.
+///
+/// - `nominal_of(c)` — the font's nominal (cmap) glyph id for char `c`, if any.
+/// - `is_nominal_gid(gid)` — whether `gid` is the nominal glyph of *some* codepoint. Only
+///   called when a glyph is not its own character's nominal glyph, so the caller can build
+///   the (potentially large) nominal-glyph-id set lazily.
+///
+/// Bails when:
+/// 1. glyph and character counts differ (ligature / conjunct / one char → several glyphs);
+/// 2. two glyphs share a glyph id — one CID cannot carry two codepoints, so a character is
+///    dropped (e.g. a Kannada conjunct that reuses a consonant glyph);
+/// 3. a glyph is the nominal glyph of a *different* codepoint than the one it is paired
+///    with — its CID is shared with that standalone character, so distributing collides
+///    (reordering matras like Devanagari `कि`; two-part vowels like `ो` reusing `ा`).
+///
+/// A glyph that is its char's own nominal glyph (a), or no codepoint's nominal glyph at
+/// all (b, a pure GSUB variant such as a contextual Thai tone form), is a safe carrier and
+/// keeps copying in viewers that ignore `/ActualText`.
+fn cluster_distributes(
+    glyph_ids: &[u32],
+    chars: &[char],
+    nominal_of: impl Fn(char) -> Option<u32>,
+    is_nominal_gid: impl Fn(u32) -> bool,
+) -> bool {
+    if glyph_ids.len() != chars.len() {
+        return false;
+    }
+    for (i, &gid) in glyph_ids.iter().enumerate() {
+        if glyph_ids[..i].contains(&gid) {
+            return false;
+        }
+    }
+    for (&gid, &c) in glyph_ids.iter().zip(chars.iter()) {
+        if nominal_of(c) == Some(gid) {
+            continue; // (a) glyph is this character's own nominal glyph
+        }
+        if is_nominal_gid(gid) {
+            return false; // shared with a different codepoint's standalone glyph
+        }
+        // else (b) no codepoint's nominal glyph -> safe pure variant
+    }
+    true
 }
 
 /// Give each glyph in a spanned cluster that still lacks a ToUnicode codepoint its
@@ -305,56 +356,29 @@ where
     U: Glyph,
 {
     let chars: Vec<char> = cluster_text.chars().collect();
+    let glyph_ids: Vec<u32> = head.iter().map(|g| g.glyph_id().to_u32()).collect();
 
-    // Act on the 1:1 case: as many glyphs as characters. Then each glyph can carry
-    // exactly its own character instead of the first glyph carrying the whole cluster
-    // and the rest nothing. This keeps a mark glyph that is shared across clusters
-    // (e.g. `◌ั` in both `กั` and `ตั้`) consistent, so the cluster round-trips through
-    // ToUnicode alone without dropping or doubling a mark.
-    //
-    // Other counts (ligatures, one codepoint shaped to several glyphs) keep `func`'s
-    // first-glyph-carries-all behavior plus `/ActualText`, which already extracts
-    // correctly there.
-    if head.len() != chars.len() {
+    // Decide whether distributing is safe for this cluster (see `cluster_distributes`),
+    // driven by the real font cmap. The nominal-glyph-id set is built lazily — only when a
+    // glyph is not its own character's nominal glyph — so the common case stays cheap.
+    let distributes = {
+        let font = font_container.cid_font().font();
+        let charmap = font.font_ref().charmap();
+        let nominal_gids: std::cell::OnceCell<std::collections::HashSet<u32>> =
+            std::cell::OnceCell::new();
+        cluster_distributes(
+            &glyph_ids,
+            &chars,
+            |c| charmap.map(c).map(|g| g.to_u32()),
+            |gid| {
+                nominal_gids
+                    .get_or_init(|| charmap.mappings().map(|(_, g)| g.to_u32()).collect())
+                    .contains(&gid)
+            },
+        )
+    };
+    if !distributes {
         return false;
-    }
-
-    // Shared-glyph safety guard. Per-glyph ToUnicode is correct only when each glyph is a
-    // safe carrier for its character. A glyph is safe if either (a) it is char[i]'s own
-    // nominal cmap glyph, or (b) it is no codepoint's nominal glyph at all (a pure GSUB
-    // variant, e.g. a contextual Thai tone-mark form — it has no standalone identity, so
-    // assigning it char[i] cannot collide). It is UNSAFE when it is the nominal glyph of a
-    // *different* codepoint: that glyph's CID is shared with a standalone character, so
-    // assigning char[i] collides with that character's ToUnicode (one CID, last write wins).
-    // Unsafe clusters bail to `func`'s first-glyph-carries-all mapping plus `/ActualText`,
-    // which extracts them correctly. This covers reordering matras (Devanagari `कि`, matra
-    // glyph is nominal for U+093F), two-part vowels (`ो` reuses the aa-matra glyph `ा`
-    // U+093E), and conjunct/medial forms that reuse standalone glyphs (Kannada, Myanmar);
-    // Thai stacking marks pass via (a)/(b) and keep copying in viewers that ignore
-    // `/ActualText`.
-    // Internal collision: two glyphs sharing a glyph id map to one CID, so they cannot carry
-    // distinct codepoints (last write wins) and a character is dropped (e.g. the repeated
-    // consonant in a Kannada conjunct). Bail to first-glyph-carries-all + `/ActualText`.
-    for (i, g) in head.iter().enumerate() {
-        if head[..i].iter().any(|h| h.glyph_id() == g.glyph_id()) {
-            return false;
-        }
-    }
-
-    let font = font_container.cid_font().font();
-    let charmap = font.font_ref().charmap();
-    let mut nominal_gids: Option<std::collections::HashSet<u32>> = None;
-    for (g, c) in head.iter().zip(chars.iter().copied()) {
-        let gid = g.glyph_id().to_skrifa();
-        if charmap.map(c) == Some(gid) {
-            continue; // (a) glyph is this character's own nominal glyph
-        }
-        let set = nominal_gids
-            .get_or_insert_with(|| charmap.mappings().map(|(_, g)| g.to_u32()).collect());
-        if set.contains(&gid.to_u32()) {
-            return false; // shared with a different codepoint's standalone glyph
-        }
-        // else (b) no codepoint's nominal glyph -> safe pure variant
     }
 
     for (g, c) in head.iter().zip(chars) {
@@ -571,5 +595,113 @@ fn check_text_span_prop(
         *do_text_span = true;
     } else if codepoints.is_none() {
         pdf_font.set_codepoints(pdf_glyph, text.to_string(), glyph.location());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cluster_distributes;
+    use std::collections::HashSet;
+
+    /// Build a synthetic font: `map` lists each character's nominal cmap glyph id, and the
+    /// set of all nominal glyph ids is derived from it. Returns the two closures that
+    /// `cluster_distributes` needs. Mirrors the `gid_of` helper in `content.rs`'s tests, so
+    /// the guard's decision logic can be exercised without a real font or a rendered PDF.
+    fn synth_font(map: Vec<(char, u32)>) -> (impl Fn(char) -> Option<u32>, impl Fn(u32) -> bool) {
+        let nominal: HashSet<u32> = map.iter().map(|&(_, g)| g).collect();
+        let nominal_of = move |c: char| map.iter().find(|&&(ch, _)| ch == c).map(|&(_, g)| g);
+        let is_nominal = move |g: u32| nominal.contains(&g);
+        (nominal_of, is_nominal)
+    }
+
+    #[test]
+    fn distributes_base_plus_in_order_mark() {
+        // Base + combining mark, in order, each its own nominal glyph (Devanagari ka क +
+        // anusvara ं) -> distribute. This is the copy-fix value case.
+        let (nominal_of, is_nominal) = synth_font(vec![('\u{0915}', 10), ('\u{0902}', 20)]);
+        assert!(cluster_distributes(&[10, 20], &['\u{0915}', '\u{0902}'], nominal_of, is_nominal));
+    }
+
+    #[test]
+    fn distributes_pure_gsub_variant() {
+        // A glyph that is no codepoint's nominal (a contextual GSUB form, e.g. a lowered
+        // Thai tone mark shaped to gid 999) is a safe carrier for its character.
+        let (nominal_of, is_nominal) = synth_font(vec![('\u{0E01}', 1), ('\u{0E48}', 2)]);
+        assert!(cluster_distributes(&[1, 999], &['\u{0E01}', '\u{0E48}'], nominal_of, is_nominal));
+    }
+
+    #[test]
+    fn bails_on_count_mismatch() {
+        // Conjunct: 3 characters shape to 2 glyphs (Devanagari क् + ष) -> bail.
+        let (nominal_of, is_nominal) =
+            synth_font(vec![('\u{0915}', 10), ('\u{094D}', 11), ('\u{0937}', 12)]);
+        assert!(!cluster_distributes(
+            &[10, 12],
+            &['\u{0915}', '\u{094D}', '\u{0937}'],
+            nominal_of,
+            is_nominal
+        ));
+    }
+
+    #[test]
+    fn bails_on_internal_glyph_id_collision() {
+        // Two glyphs share a glyph id -> one CID, cannot carry two distinct codepoints.
+        let (nominal_of, is_nominal) = synth_font(vec![('\u{0CB0}', 30), ('\u{0C95}', 10)]);
+        assert!(!cluster_distributes(
+            &[30, 30],
+            &['\u{0CB0}', '\u{0C95}'],
+            nominal_of,
+            is_nominal
+        ));
+    }
+
+    #[test]
+    fn bails_when_glyph_is_a_different_codepoints_nominal() {
+        // Reordering matra: the i-matra glyph (nominal of ि U+093F) reorders into slot 0 and
+        // is paired by position with क -> shared CID, would corrupt (कि -> कक).
+        let (nominal_of, is_nominal) = synth_font(vec![('\u{0915}', 10), ('\u{093F}', 40)]);
+        assert!(!cluster_distributes(
+            &[40, 10],
+            &['\u{0915}', '\u{093F}'],
+            nominal_of,
+            is_nominal
+        ));
+    }
+
+    /// Real-font regression test: drive the same predicate with NotoSansDevanagari's actual
+    /// cmap and rustybuzz shaping, so it catches a real change in shaping behavior. Each
+    /// input below is a single shaping cluster, so the whole run is one `head`.
+    #[test]
+    fn devanagari_real_font_distribute_decisions() {
+        use crate::text::shape::naive_shape;
+        use crate::text::{Font, TextDirection};
+        use skrifa::MetadataProvider;
+        use std::path::PathBuf;
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/NotoSansDevanagari-Regular.ttf");
+        let font = Font::new(std::fs::read(&path).unwrap().into(), 0).unwrap();
+
+        let decide = |text: &str| -> bool {
+            let glyphs = naive_shape(text, font.clone(), TextDirection::Auto);
+            let glyph_ids: Vec<u32> = glyphs.iter().map(|g| g.glyph_id.to_u32()).collect();
+            let chars: Vec<char> = text.chars().collect();
+            let charmap = font.font_ref().charmap();
+            let nominal: HashSet<u32> = charmap.mappings().map(|(_, g)| g.to_u32()).collect();
+            cluster_distributes(
+                &glyph_ids,
+                &chars,
+                |c| charmap.map(c).map(|g| g.to_u32()),
+                |g| nominal.contains(&g),
+            )
+        };
+
+        // कं  ka + anusvara: 1:1, in order -> distribute (the copy-fix value case).
+        assert!(decide("\u{0915}\u{0902}"), "कं should distribute");
+        // कि  ka + i-matra: the i-matra reorders before the base and reuses the standalone
+        // ि glyph -> MUST bail. Regression test for the कि -> कक corruption.
+        assert!(!decide("\u{0915}\u{093F}"), "कि must bail (reordering matra)");
+        // क्ष  ka + virama + ssa: conjunct, fewer glyphs than characters -> bail.
+        assert!(!decide("\u{0915}\u{094D}\u{0937}"), "क्ष must bail (conjunct)");
     }
 }

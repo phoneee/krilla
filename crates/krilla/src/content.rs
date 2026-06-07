@@ -80,6 +80,21 @@ const SHARED_GLYPH_CLUSTERS: &[SharedGlyphCluster] = &[
         precomposed: '\u{0E33}',
         components: &['\u{0E4D}', '\u{0E32}'],
     },
+    // Devanagari two-part vowels, in fonts that decompose them into the standalone matra
+    // glyphs (e.g. Siddhanta). Components are in glyph (visual) order; the last is the
+    // carrier. Fonts that instead shape these as one precomposed glyph never match here
+    // (the glyph ids won't resolve to the standalone components) and stay on the 1:1
+    // distribute path -- so this entry is a no-op there, not a regression.
+    // `◌ो` (U+094B) -> sara-aa-like `ा` (U+093E) + e-matra `े` (U+0947).
+    SharedGlyphCluster {
+        precomposed: '\u{094B}',
+        components: &['\u{093E}', '\u{0947}'],
+    },
+    // `◌ौ` (U+094C) -> `ा` (U+093E) + ai-matra `ै` (U+0948).
+    SharedGlyphCluster {
+        precomposed: '\u{094C}',
+        components: &['\u{093E}', '\u{0948}'],
+    },
 ];
 
 /// The ToUnicode role planned for one glyph of an aliased cluster by
@@ -1669,5 +1684,57 @@ mod tests {
     fn missing_component_in_font_falls_back() {
         // A font cmap that lacks a component character cannot drive the alias path.
         assert!(plan_alias_roles(&[NIKHAHIT, SARA_AA], "\u{0E33}", |_| None).is_none());
+    }
+
+    // Devanagari two-part vowels. In a font that decomposes them into shared standalone
+    // matra glyphs (e.g. Siddhanta, the font from the original #4225 report), ो/ौ are the
+    // same 1-codepoint -> 2-shared-glyph case as Thai sara-am. Synthetic gids mirror the
+    // shaping observed in Siddhanta: को -> [क, ा, े], कौ -> [क, ा, ै].
+    const DEVA_KA: u32 = 151; //  क  U+0915
+    const DEVA_AA: u32 = 80; //   ा  U+093E (first component, joiner)
+    const DEVA_E: u32 = 62; //    े  U+0947 (last component, carrier of ो)
+    const DEVA_AI: u32 = 63; //   ै  U+0948 (last component, carrier of ौ)
+
+    const O_MATRA: char = '\u{094B}';
+    const AU_MATRA: char = '\u{094C}';
+
+    fn gid_of_deva(c: char) -> Option<u32> {
+        match c {
+            '\u{0915}' => Some(DEVA_KA),
+            '\u{093E}' => Some(DEVA_AA),
+            '\u{0947}' => Some(DEVA_E),
+            '\u{0948}' => Some(DEVA_AI),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn devanagari_o_matra_aliases_its_components() {
+        // को shapes to [क, ा, े]; ो (U+094B) -> ा + े, carrier (े) gets ो, ा an invisible joiner.
+        let roles =
+            plan_alias_roles(&[DEVA_KA, DEVA_AA, DEVA_E], "\u{0915}\u{094B}", gid_of_deva).unwrap();
+        assert_eq!(
+            roles,
+            vec![
+                AliasRole::Real('\u{0915}'),
+                AliasRole::Joiner,
+                AliasRole::Carrier(O_MATRA),
+            ]
+        );
+    }
+
+    #[test]
+    fn devanagari_au_matra_aliases_its_components() {
+        // कौ shapes to [क, ा, ै]; ौ (U+094C) -> ा + ै, carrier (ै) gets ौ.
+        let roles =
+            plan_alias_roles(&[DEVA_KA, DEVA_AA, DEVA_AI], "\u{0915}\u{094C}", gid_of_deva).unwrap();
+        assert_eq!(
+            roles,
+            vec![
+                AliasRole::Real('\u{0915}'),
+                AliasRole::Joiner,
+                AliasRole::Carrier(AU_MATRA),
+            ]
+        );
     }
 }

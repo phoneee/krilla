@@ -698,6 +698,12 @@ mod tests {
 
         // कं  ka + anusvara: 1:1, in order -> distribute (the copy-fix value case).
         assert!(decide("\u{0915}\u{0902}"), "कं should distribute");
+        // को / कौ  two-part vowels: NotoSansDevanagari shapes each matra as a single
+        // precomposed glyph that is its own nominal cmap glyph (it does NOT decompose into
+        // े/ै + ा sharing the standalone matras' GIDs), so these are ordinary 1:1 base+mark
+        // clusters that distribute and copy via ToUnicode alone -- no dup-CID alias needed.
+        assert!(decide("\u{0915}\u{094B}"), "को should distribute (precomposed o-matra glyph)");
+        assert!(decide("\u{0915}\u{094C}"), "कौ should distribute (precomposed au-matra glyph)");
         // कि  ka + i-matra: the i-matra reorders before the base and reuses the standalone
         // ि glyph -> MUST bail. Regression test for the कि -> कक corruption.
         assert!(!decide("\u{0915}\u{093F}"), "कि must bail (reordering matra)");

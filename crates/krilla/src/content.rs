@@ -130,7 +130,14 @@ fn plan_alias_roles(
         .filter(|r| text.contains(r.precomposed))
         .collect();
     if active.is_empty() {
-        return None;
+        // No shared-glyph precomposed character. This planner is reached only for a
+        // cluster that already failed to round-trip via the font cmap (it carries
+        // `/ActualText`), which for such a cluster means a mark was shaped to a
+        // contextual *variant* glyph absent from the cmap — e.g. a tone lowered onto a
+        // bare tall consonant (Thai `ห่`, `ข้`). Map each glyph to its source character
+        // positionally so the ToUnicode CMap round-trips on its own and `/ActualText`
+        // (which Apple Preview/PDFKit ignore) can be dropped.
+        return plan_positional_variants(glyph_gids, text, gid_of);
     }
 
     // Resolve each active rule's components to standalone glyph ids:
@@ -186,6 +193,57 @@ fn plan_alias_roles(
     }
 
     Some(roles)
+}
+
+/// Plan all-`Real` roles for a 1:1 cluster that has no [`SHARED_GLYPH_CLUSTERS`]
+/// precomposed character but does contain a contextually-substituted glyph absent
+/// from the font cmap (so the cluster failed to round-trip and carries
+/// `/ActualText`). Mapping each glyph to its source character positionally lets the
+/// ToUnicode CMap round-trip on its own, so the caller can drop `/ActualText`.
+///
+/// Returns `None` (keep `/ActualText`) unless the glyphs align with the characters
+/// in order. Order is verified by requiring every glyph that *is* the cmap glyph of
+/// some character to sit at that character's own position: a glyph holding another
+/// character's cmap glyph means the run is reordered (e.g. an Indic pre-base matra),
+/// where positional mapping would corrupt the text. A fully canonical cluster needs
+/// no alias (it already round-trips through the normal path), so it returns `None`.
+fn plan_positional_variants(
+    glyph_gids: &[u32],
+    text: &str,
+    gid_of: impl Fn(char) -> Option<u32>,
+) -> Option<Vec<AliasRole>> {
+    let chars: Vec<char> = text.chars().collect();
+    if glyph_gids.len() != chars.len() {
+        return None; // only a base plus its combining marks aligns 1:1
+    }
+
+    let mut needs_alias = false;
+    for (i, &gid) in glyph_gids.iter().enumerate() {
+        match gid_of(chars[i]) {
+            // The canonical glyph for this character, in its own position.
+            Some(g) if g == gid => {}
+            // A non-canonical glyph for chars[i]: treat it as that character's
+            // contextual variant, but only if no *other* character owns this gid in
+            // the cmap — otherwise the glyphs are reordered and positional mapping
+            // would be wrong, so bail to `/ActualText`.
+            _ => {
+                if chars
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &c)| j != i && gid_of(c) == Some(gid))
+                {
+                    return None;
+                }
+                needs_alias = true;
+            }
+        }
+    }
+
+    if !needs_alias {
+        return None;
+    }
+
+    Some(chars.into_iter().map(AliasRole::Real).collect())
 }
 
 pub(crate) struct ContentBuilder {
@@ -830,21 +888,29 @@ impl ContentBuilder {
         positioned.finish();
     }
 
-    /// If `fragment` is a cluster containing a [`SHARED_GLYPH_CLUSTERS`] precomposed
-    /// character, draw it with duplicate-CID ToUnicode and return `true`; otherwise
-    /// return `false` and let the caller fall back to the normal `/ActualText` path.
+    /// If `fragment` is a cluster whose per-glyph ToUnicode can be made to round-trip
+    /// — so the cluster copies correctly without `/ActualText` — draw it that way and
+    /// return `true`; otherwise return `false` and let the caller fall back to the
+    /// normal `/ActualText` path. Two cases qualify:
     ///
-    /// Such a character shapes into component glyphs whose GIDs are shared with the
-    /// standalone components, so no per-CID ToUnicode can spell it without corrupting
-    /// the standalones — which is why krilla normally falls back to `/ActualText`
-    /// (only honoured by Acrobat/Chrome). Here we instead give those glyphs fresh
-    /// *alias* CIDs (same outline, own ToUnicode): the carrier component carries the
-    /// whole character and the others carry an invisible [`COMPONENT_JOINER`], so the
-    /// ToUnicode CMap alone round-trips in glyph order even for viewers that ignore
-    /// `/ActualText` (Apple Preview, Firefox). Other glyphs keep their real CID and
-    /// 1:1 mapping. See [`plan_alias_roles`] for the alignment, which aborts (keeping
-    /// the `/ActualText` path) on any non-glyf font or cluster that does not align.
-    /// The motivating case is Thai sara-am `ำ`; see [`SharedGlyphCluster`].
+    /// 1. A [`SHARED_GLYPH_CLUSTERS`] precomposed character (e.g. Thai sara-am `ำ`)
+    ///    shapes into component glyphs whose GIDs are shared with the standalone
+    ///    components, so no per-CID ToUnicode can spell it without corrupting the
+    ///    standalones. We give those glyphs fresh *alias* CIDs (same outline, own
+    ///    ToUnicode): the carrier component carries the whole character and the others
+    ///    an invisible [`COMPONENT_JOINER`]. This uses [`add_alias`] and so needs a
+    ///    glyf font; on any other font `add_alias` returns `None` and we fall back.
+    ///
+    /// 2. A plain base+mark cluster whose mark shaped to a contextual *variant* glyph
+    ///    absent from the cmap (e.g. a tone lowered onto a bare tall consonant: Thai
+    ///    `ห่`, `ข้`). [`plan_positional_variants`] maps each glyph to its source
+    ///    character positionally; this uses the normal `add_glyph` path and so works
+    ///    for CFF/OTF fonts (e.g. Kinnari) too.
+    ///
+    /// Either way the ToUnicode CMap alone round-trips even for viewers that ignore
+    /// `/ActualText` (Apple Preview/PDFKit, Firefox). See [`plan_alias_roles`] for the
+    /// alignment, which returns `None` (keeping `/ActualText`) on any cluster that does
+    /// not align.
     #[allow(clippy::too_many_arguments)]
     fn try_emit_aliased_cluster(
         &mut self,
@@ -870,9 +936,11 @@ impl ContentBuilder {
         let roles = {
             let borrowed = font_container.borrow();
             let cid_font = borrowed.cid_font();
-            if !cid_font.is_glyf() {
-                return false;
-            }
+            // No `is_glyf()` gate here: the `Joiner`/`Carrier` roles self-guard below
+            // (`add_alias` returns `None` on a non-glyf font, so the cluster falls back
+            // to `/ActualText`), while an all-`Real` plan uses the normal `add_glyph`
+            // path and so works for CFF/OTF fonts too — which is exactly the case for
+            // a contextually-substituted Thai tone variant in a CFF font (e.g. Kinnari).
             let font = cid_font.font();
             let charmap = font.font_ref().charmap();
             match plan_alias_roles(&glyph_gids, text, |c| charmap.map(c).map(|g| g.to_u32())) {
@@ -1616,6 +1684,8 @@ mod tests {
     const SARA_AA: u32 = 200; //  า  U+0E32 (last component, carrier)
     const NOR: u32 = 300; //      น  U+0E19
     const TONE: u32 = 400; //     ้  U+0E49 (mai tho)
+    const HOR: u32 = 500; //      ห  U+0E2B
+    const MAI_EK: u32 = 600; //   ่  U+0E48 (canonical cmap glyph)
 
     const SARA_AM: char = '\u{0E33}';
 
@@ -1625,8 +1695,40 @@ mod tests {
             '\u{0E32}' => Some(SARA_AA),
             '\u{0E19}' => Some(NOR),
             '\u{0E49}' => Some(TONE),
+            '\u{0E2B}' => Some(HOR),
+            '\u{0E48}' => Some(MAI_EK),
             _ => None,
         }
+    }
+
+    #[test]
+    fn bare_consonant_contextual_tone_variant_aliases_positionally() {
+        // `ห่`: ห + a mai-ek lowered onto the bare tall consonant. The shaped tone glyph
+        // (999) is a contextual variant absent from the cmap, so the cluster carries
+        // `/ActualText` and has no precomposed char. It used to fall back (PDFKit then
+        // drops the mark); now each glyph maps to its character positionally so the
+        // ToUnicode round-trips.
+        let shaped_tone = 999;
+        let roles = plan_alias_roles(&[HOR, shaped_tone], "\u{0E2B}\u{0E48}", gid_of).unwrap();
+        assert_eq!(
+            roles,
+            vec![AliasRole::Real('\u{0E2B}'), AliasRole::Real('\u{0E48}')]
+        );
+    }
+
+    #[test]
+    fn fully_canonical_cluster_is_not_aliased() {
+        // Both glyphs are the cmap glyphs for their characters, so the cluster already
+        // round-trips through the normal path; the planner must not allocate aliases.
+        assert!(plan_alias_roles(&[HOR, MAI_EK], "\u{0E2B}\u{0E48}", gid_of).is_none());
+    }
+
+    #[test]
+    fn reordered_cluster_without_precomposed_char_falls_back() {
+        // Glyphs in the reverse of logical order (an Indic-style pre-base reordering):
+        // position 0 holds the cmap glyph of the *second* character, so positional
+        // mapping would corrupt the text — bail to `/ActualText`.
+        assert!(plan_alias_roles(&[TONE, NOR], "\u{0E19}\u{0E49}", gid_of).is_none());
     }
 
     #[test]

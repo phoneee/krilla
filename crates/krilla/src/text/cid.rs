@@ -36,6 +36,12 @@ pub(crate) const SYSTEM_INFO: SystemInfo = SystemInfo {
 
 pub(crate) type Cid = u16;
 
+/// Base CID for synthetic "alias" glyphs (see [`CIDFont::add_alias`]). Alias CIDs
+/// live above any realistic subset so they never collide with the subsetter's
+/// consecutive-from-0 CIDs; a guard refuses aliasing once the real subset reaches
+/// this size (only pathologically large fonts, which then fall back to ActualText).
+const ALIAS_BASE: Cid = 0x4000;
+
 /// A shared function for CID fonts and Type3 fonts to write the cmap entries.
 pub(crate) fn write_cmap_entry<G>(
     font: &Font,
@@ -113,6 +119,15 @@ pub(crate) struct CIDFont {
     cmap_entries: FxHashMap<u16, (String, Option<Location>)>,
     /// The widths of the glyphs, _indexed by their CID_.
     widths: Vec<f32>,
+    /// Synthetic "alias" glyphs: each entry `i` is a CID `ALIAS_BASE + i` that
+    /// renders the *same* subset GID as some real glyph (via a non-identity
+    /// CIDToGIDMap) but carries its own ToUnicode. Used to give two PDF glyphs
+    /// the same outline yet different copyable text (e.g. Thai sara-am `ำ`, whose
+    /// nikhahit/sara-aa glyphs are shared with the standalone vowels `◌ํ`/`า`).
+    /// `(subset_gid, width)`.
+    aliases: Vec<(u16, f32)>,
+    /// Deduplicates aliases by `(subset_gid, to_unicode)` so one is reused.
+    alias_cache: FxHashMap<(u16, String), Cid>,
     is_empty: bool,
 }
 
@@ -127,9 +142,57 @@ impl CIDFont {
             glyph_remapper: GlyphRemapper::new(),
             cmap_entries: FxHashMap::default(),
             widths,
+            aliases: Vec::new(),
+            alias_cache: FxHashMap::default(),
             font,
             is_empty: true,
         }
+    }
+
+    /// Whether this is a glyf-outline (TrueType) font. Alias CIDs require a
+    /// non-identity CIDToGIDMap, which only applies to glyf fonts (CFF CID-keyed
+    /// fonts force an identity mapping); callers must fall back for non-glyf.
+    pub(crate) fn is_glyf(&self) -> bool {
+        self.font.font_ref().glyf().is_ok()
+    }
+
+    /// Register an *alias* of `glyph_id`: a fresh CID that renders the same glyph
+    /// outline but maps to `text` in the ToUnicode CMap, independent of the real
+    /// glyph's own mapping. Returns the alias CID, or `None` if aliasing is not
+    /// possible for this font (non-glyf, or the subset is too large to reserve the
+    /// alias range) — in which case the caller keeps the ActualText path.
+    pub(crate) fn add_alias(
+        &mut self,
+        glyph_id: GlyphId,
+        text: String,
+        location: Option<Location>,
+    ) -> Option<Cid> {
+        if !self.is_glyf() {
+            return None;
+        }
+        // Ensure the real glyph is part of the subset; its CID equals its subset GID.
+        let subset_gid = self.add_glyph(glyph_id);
+        let key = (subset_gid, text.clone());
+        if let Some(&cid) = self.alias_cache.get(&key) {
+            return Some(cid);
+        }
+        // The real subset must stay strictly below the alias range, and we must not
+        // run past u16.
+        if u32::from(self.glyph_remapper.num_gids()) >= u32::from(ALIAS_BASE)
+            || self.aliases.len() >= usize::from(u16::MAX - ALIAS_BASE)
+        {
+            return None;
+        }
+        let alias_cid = ALIAS_BASE + self.aliases.len() as u16;
+        let width = self.font.advance_width(glyph_id).unwrap_or(0.0);
+        self.aliases.push((subset_gid, width));
+        self.alias_cache.insert(key, alias_cid);
+        self.cmap_entries.insert(alias_cid, (text, location));
+        Some(alias_cid)
+    }
+
+    fn has_aliases(&self) -> bool {
+        !self.aliases.is_empty()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -198,6 +261,11 @@ impl CIDFont {
         let cmap_ref = sc.new_ref();
         let cid_set_ref = sc.new_ref();
         let data_ref = sc.new_ref();
+        let cid_to_gid_ref = if self.has_aliases() {
+            Some(sc.new_ref())
+        } else {
+            None
+        };
 
         let glyph_remapper = &self.glyph_remapper;
 
@@ -278,7 +346,13 @@ impl CIDFont {
         cid.font_descriptor(descriptor_ref);
         cid.default_width(0.0);
 
-        if !is_cff {
+        if is_cff {
+            // CFF CID-keyed fonts use an implicit identity CID-to-GID mapping.
+        } else if let Some(c2g_ref) = cid_to_gid_ref {
+            // Non-identity: real CIDs map identically (CID == subset GID), while
+            // alias CIDs (>= ALIAS_BASE) point back at the subset GID they duplicate.
+            cid.cid_to_gid_map_stream(c2g_ref);
+        } else {
             cid.cid_to_gid_map_predefined(Name(b"Identity"));
         }
 
@@ -295,9 +369,38 @@ impl CIDFont {
             }
             first = end;
         }
+        // Widths for alias CIDs (each maps to the duplicated glyph's advance).
+        for (i, &(_, w)) in self.aliases.iter().enumerate() {
+            if w != 0.0 {
+                let cid_num = ALIAS_BASE + i as u16;
+                width_writer.same(cid_num, cid_num, to_pdf_units(w));
+            }
+        }
 
         width_writer.finish();
         cid.finish();
+
+        // A non-identity CIDToGIDMap: identity for the real subset, plus each alias
+        // CID mapped back to the subset GID it renders.
+        if let Some(c2g_ref) = cid_to_gid_ref {
+            let entries = ALIAS_BASE as usize + self.aliases.len();
+            let mut map = vec![0u8; entries * 2];
+            for g in 0..num_glyphs as usize {
+                map[g * 2] = (g >> 8) as u8;
+                map[g * 2 + 1] = (g & 0xFF) as u8;
+            }
+            for (i, &(subset_gid, _)) in self.aliases.iter().enumerate() {
+                let cid_num = ALIAS_BASE as usize + i;
+                map[cid_num * 2] = (subset_gid >> 8) as u8;
+                map[cid_num * 2 + 1] = (subset_gid & 0xFF) as u8;
+            }
+            let c2g =
+                FilterStreamBuilder::new_from_binary_data(&map).finish(&sc.serialize_settings());
+            let mut stream = stream_chunk.stream(c2g_ref, c2g.encoded_data());
+            c2g.write_filters(stream.deref_mut());
+            stream.finish();
+            c2g.finish();
+        }
 
         // The only reason we write this in the first place is that PDF/A-1b requires
         // a CIDSet.
@@ -310,6 +413,15 @@ impl CIDFont {
                 let padding = num_glyphs % 8;
                 if padding != 0 {
                     bytes.push(!(0xFF >> padding))
+                }
+                // Alias CIDs are not consecutive with the subset; mark them present.
+                for i in 0..self.aliases.len() {
+                    let cid_num = ALIAS_BASE as usize + i;
+                    let byte = cid_num / 8;
+                    if bytes.len() <= byte {
+                        bytes.resize(byte + 1, 0);
+                    }
+                    bytes[byte] |= 0x80 >> (cid_num % 8);
                 }
 
                 bytes
@@ -383,6 +495,13 @@ impl CIDFont {
             for g in 1..self.glyph_remapper.num_gids() {
                 let entry = self.cmap_entries.get(&g);
                 write_cmap_entry(&self.font, entry, sc, &mut cmap, g);
+            }
+
+            // Alias CIDs live above the subset range; emit their ToUnicode too.
+            for i in 0..self.aliases.len() {
+                let cid_num = ALIAS_BASE + i as u16;
+                let entry = self.cmap_entries.get(&cid_num);
+                write_cmap_entry(&self.font, entry, sc, &mut cmap, cid_num);
             }
 
             cmap

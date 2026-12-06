@@ -42,9 +42,13 @@ use crate::text::{Glyph, GlyphId, Palette};
 use crate::util::{calculate_stroke_bbox, NameExt};
 
 /// The invisible character mapped onto the non-carrier component glyphs of a
-/// [`SharedGlyphCluster`]. U+2060 WORD JOINER is zero-width and is dropped by text
-/// extraction, so a cluster copies as the single precomposed character rather than
-/// its components.
+/// [`SharedGlyphCluster`], because krilla rejects a glyph with empty text.
+///
+/// U+2060 WORD JOINER is zero-width, but text extraction does not drop it: Preview,
+/// PDFium, poppler and MuPDF all copy it, so `ตำ` comes out as `ต` + U+2060 + `ำ`.
+/// Without the alias, `ำ` copies as `◌ํ` + `า`, its compatibility decomposition,
+/// which NFKC-normalizing search already treats as equal. This alias path is kept
+/// for reference only; it is not a proposed fix.
 const COMPONENT_JOINER: char = '\u{2060}';
 
 /// A precomposed character that the shaper renders through several *component*
